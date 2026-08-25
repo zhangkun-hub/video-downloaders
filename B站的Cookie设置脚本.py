@@ -40,7 +40,7 @@ def setup_cookie_manual():
     print("")
     print("=" * 60)
     
-    cookie_input = input("\n请粘贴您的Cookie（按Ctrl+D或Ctrl+Z结束输入）:\n")
+    cookie_input = input("\n请粘贴您的Cookie（回车结束输入）:\n")
     
     # 如果用户粘贴了多行，合并为一行
     if isinstance(cookie_input, list):

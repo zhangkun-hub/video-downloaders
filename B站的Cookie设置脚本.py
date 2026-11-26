@@ -9,6 +9,10 @@ import sys
 
 # ====== 自定义路径配置 ======
 COOKIE_DIR = r"F:\视频\b站视频"
+# F盘不存在时回退到脚本所在目录
+if not os.path.exists(os.path.splitdrive(COOKIE_DIR)[0] + os.sep):
+    print("⚠️  未检测到F盘，Cookie将保存到脚本所在目录")
+    COOKIE_DIR = os.path.dirname(os.path.abspath(__file__))
 COOKIE_FILE = os.path.join(COOKIE_DIR, "bilibili_cookies.txt")
 # ===========================
 
@@ -41,12 +45,8 @@ def setup_cookie_manual():
     print("=" * 60)
     
     cookie_input = input("\n请粘贴您的Cookie（回车结束输入）:\n")
-    
-    # 如果用户粘贴了多行，合并为一行
-    if isinstance(cookie_input, list):
-        cookie_str = ' '.join([line.strip() for line in cookie_input])
-    else:
-        cookie_str = cookie_input.strip()
+
+    cookie_str = cookie_input.strip()
     
     # 清理Cookie字符串
     cookie_str = ' '.join(cookie_str.split())  # 移除多余空格

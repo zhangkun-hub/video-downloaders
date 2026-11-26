@@ -322,25 +322,27 @@ class BilibiliVideoDownloader:
             print(f"⚠️  WBI密钥长度异常: img_key={len(img_key)}, sub_key={len(sub_key)}")
             return params
         
-        # 混合密钥
+        # 混合密钥：img_key+sub_key拼接后按置换表取字符
         mixin_key_enc_tab = [
             46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
             33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
             61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11,
             36, 20, 34, 44, 52
         ]
-        
-        # 修复索引越界问题
-        mixin_key = ''.join([img_key[i % 32] for i in mixin_key_enc_tab])[:32]
-        
+        raw_key = img_key + sub_key
+        mixin_key = ''.join([raw_key[i] for i in mixin_key_enc_tab])[:32]
+
+        # 添加时间戳（WBI签名要求wts存在并参与签名）
+        params['wts'] = str(int(time.time()))
+
         # 参数排序
         params_sorted = dict(sorted(params.items()))
         query = urllib.parse.urlencode(params_sorted)
-        
-        # 添加w_rid
+
+        # 计算w_rid
         w_rid = hashlib.md5((query + mixin_key).encode()).hexdigest()
         params['w_rid'] = w_rid
-        
+
         return params
     
     def _get_wbi_keys(self) -> Tuple[str, str]:
@@ -556,7 +558,9 @@ class BilibiliVideoDownloader:
         
         # 记录实际获取到的清晰度
         actual_quality = None
-        
+        # 用户是否已确认低清晰度下载（只询问一次）
+        quality_confirmed = False
+
         # 尝试不同接口
         for i, endpoint in enumerate(api_endpoints):
             print(f"🔍 尝试接口 {i+1}: {endpoint['url']}")
@@ -600,9 +604,12 @@ class BilibiliVideoDownloader:
                                     else:
                                         print(f"⚠️  接口 {i+1}: 实际清晰度低于所选 ({video_quality} < {quality})")
                                         print(f"   实际: {quality_map.get(video_quality, '未知')}，所选: {quality_map.get(quality, '未知')}")
-                                        proceed = input("是否继续下载? (y/n): ").strip().lower()
-                                        if proceed != 'y':
-                                            continue
+                                        if not quality_confirmed:
+                                            quality_confirmed = True
+                                            proceed = input("是否继续下载? (y/n): ").strip().lower()
+                                            if proceed != 'y':
+                                                print("❌ 已取消下载")
+                                                return None, None, {}, None
                                 else:
                                     continue
                             
@@ -677,14 +684,15 @@ class BilibiliVideoDownloader:
     def download_file_multithreaded(self, url: str, headers: Dict, filename: str, chunk_size: int = 1024 * 1024) -> bool:
         """多线程下载文件，大幅提高下载速度"""
         try:
-            # 第一次请求获取文件大小
-            response = self.session.head(url, headers=headers, timeout=10)
-            
-            if response.status_code == 403:
-                print("❌ 403禁止访问，可能需要更新cookie或登录状态")
-                return False
-            
-            total_size = int(response.headers.get('content-length', 0))
+            # 尝试用HEAD获取文件大小（失败或403时回退到单线程GET下载）
+            total_size = 0
+            try:
+                response = self.session.head(url, headers=headers, timeout=10)
+                if response.status_code == 200:
+                    total_size = int(response.headers.get('content-length', 0))
+            except:
+                pass
+
             if total_size == 0:
                 print("⚠️  无法获取文件大小，使用单线程下载")
                 return self.download_file_single(url, headers, filename, chunk_size)
@@ -774,7 +782,15 @@ class BilibiliVideoDownloader:
             if not all(results):
                 print("❌ 部分线程下载失败")
                 return False
-            
+
+            # 校验每个分块的字节数
+            for i, (start, end) in enumerate(chunk_ranges):
+                expected_size = end - start + 1
+                actual_size = os.path.getsize(temp_files[i])
+                if actual_size != expected_size:
+                    print(f"❌ 分块{i}大小不匹配: 预期 {expected_size}, 实际 {actual_size}")
+                    return False
+
             # 合并文件
             print("🔗 合并下载的分块...")
             merge_start_time = time.time()
@@ -818,58 +834,60 @@ class BilibiliVideoDownloader:
             return False
     
     def download_file_single(self, url: str, headers: Dict, filename: str, chunk_size: int = 1024 * 1024) -> bool:
-        """单线程下载文件（备用）"""
+        """单线程下载文件（备用），支持断点续传"""
         try:
-            response = self.session.head(url, headers=headers, timeout=10)
-            
-            if response.status_code == 403:
-                print("❌ 403禁止访问，可能需要更新cookie或登录状态")
-                return False
-            
-            total_size = int(response.headers.get('content-length', 0))
-            
+            # 尝试用HEAD获取文件大小（失败或403时不阻塞下载）
+            total_size = 0
+            try:
+                response = self.session.head(url, headers=headers, timeout=10)
+                if response.status_code == 200:
+                    total_size = int(response.headers.get('content-length', 0))
+            except:
+                pass
+
             downloaded_size = 0
             mode = 'wb'
-            if os.path.exists(filename):
+            if total_size > 0 and os.path.exists(filename):
                 downloaded_size = os.path.getsize(filename)
                 if downloaded_size < total_size:
                     mode = 'ab'
                     headers['Range'] = f'bytes={downloaded_size}-'
                     print(f"🔄 恢复下载: 已下载 {downloaded_size/(1024 * 1024):.2f} MB")
-            
+
             response = self.session.get(url, headers=headers, stream=True, timeout=30)
-            
+
             if response.status_code not in [200, 206]:
                 print(f"❌ 下载失败: HTTP {response.status_code}")
                 return False
-            
+
             os.makedirs(os.path.dirname(filename) if os.path.dirname(filename) else '.', exist_ok=True)
-            
+
             print(f"📥 下载 {os.path.basename(filename)}...")
-            
+
             with open(filename, mode) as f:
                 if total_size == 0:
-                    f.write(response.content)
-                    print(f"✅ 下载完成: {filename}")
+                    # 未知文件大小，流式写入
+                    for chunk in response.iter_content(chunk_size=chunk_size):
+                        if chunk:
+                            f.write(chunk)
                 else:
                     total_to_download = total_size - downloaded_size
-                    
-                    with tqdm(total=total_to_download, unit='B', unit_scale=True, 
-                              desc=os.path.basename(filename)[:20], 
-                              initial=downloaded_size, ncols=80) as pbar:
+
+                    with tqdm(total=total_to_download, unit='B', unit_scale=True,
+                              desc=os.path.basename(filename)[:20], ncols=80) as pbar:
                         for chunk in response.iter_content(chunk_size=chunk_size):
                             if chunk:
                                 f.write(chunk)
                                 pbar.update(len(chunk))
-            
+
             final_size = os.path.getsize(filename)
             if total_size > 0 and final_size != total_size:
                 print(f"⚠️  文件大小不匹配: 预期 {total_size}, 实际 {final_size}")
                 return False
-            
+
             print(f"✅ 下载完成: {filename} ({final_size/(1024 * 1024):.2f} MB)")
             return True
-            
+
         except Exception as e:
             print(f"❌ 下载过程中出错: {e}")
             return False
@@ -949,82 +967,6 @@ class BilibiliVideoDownloader:
         
         return cmd
     
-    def _merge_with_ramdisk(self, video_path: str, audio_path: str, output_path: str) -> bool:
-        """使用RAM磁盘加速合并（需要足够内存）"""
-        try:
-            # 计算所需内存
-            video_size = os.path.getsize(video_path)
-            audio_size = os.path.getsize(audio_path) if audio_path and os.path.exists(audio_path) else 0
-            estimated_output_size = int((video_size + audio_size) * 1.1)  # 加10%余量
-            
-            # 检查可用内存
-            available_memory = psutil.virtual_memory().available
-            
-            if available_memory < estimated_output_size * 2:
-                print(f"⚠️  内存不足，无法使用RAM磁盘加速（需要{estimated_output_size*2/(1024**3):.1f}GB，可用{available_memory/(1024**3):.1f}GB）")
-                return False
-            
-            print(f"💾 使用RAM磁盘加速合并（需要{estimated_output_size/(1024**3):.1f}GB内存）")
-            
-            # 创建临时目录（实际在内存中）
-            temp_dir = tempfile.mkdtemp(prefix="ram_merge_")
-            
-            try:
-                # 复制文件到临时目录
-                temp_video = os.path.join(temp_dir, "video.m4s")
-                temp_audio = os.path.join(temp_dir, "audio.m4s") if audio_path else None
-                temp_output = os.path.join(temp_dir, "output.mp4")
-                
-                print("📥 复制文件到内存...")
-                
-                # 使用大缓冲区复制文件
-                buffer_size = 1024 * 1024 * 64  # 64MB
-                
-                # 复制视频
-                with open(video_path, 'rb') as src, open(temp_video, 'wb') as dst:
-                    shutil.copyfileobj(src, dst, buffer_size)
-                
-                # 复制音频（如果有）
-                if audio_path and os.path.exists(audio_path):
-                    with open(audio_path, 'rb') as src, open(temp_audio, 'wb') as dst:
-                        shutil.copyfileobj(src, dst, buffer_size)
-                
-                print("⚡ 在内存中合并文件...")
-                
-                # 在内存中执行合并
-                start_time = time.time()
-                
-                # 构建命令
-                cmd = self._get_optimized_merge_command(temp_video, temp_audio, temp_output)
-                
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-                
-                if result.returncode == 0:
-                    # 将结果复制回硬盘
-                    print("💾 将结果保存到硬盘...")
-                    shutil.copy2(temp_output, output_path)
-                    
-                    elapsed_time = time.time() - start_time
-                    file_size = os.path.getsize(output_path) / (1024 * 1024)
-                    speed = file_size / elapsed_time if elapsed_time > 0 else 0
-                    
-                    print(f"✅ RAM磁盘合并完成! 耗时: {elapsed_time:.1f}秒, 速度: {speed:.1f} MB/s")
-                    return True
-                else:
-                    print(f"❌ 内存合并失败: {result.stderr[:500]}")
-                    return False
-                    
-            finally:
-                # 清理临时文件
-                try:
-                    shutil.rmtree(temp_dir, ignore_errors=True)
-                except:
-                    pass
-                    
-        except Exception as e:
-            print(f"❌ RAM磁盘合并失败: {e}")
-            return False
-    
     def _merge_basic(self, video_path: str, audio_path: str, output_path: str) -> bool:
         """基础合并方法"""
         try:
@@ -1052,28 +994,19 @@ class BilibiliVideoDownloader:
             return False
     
     def merge_video_audio(self, video_path: str, audio_path: str, output_path: str) -> bool:
-        """智能合并视频和音频"""
+        """合并视频和音频（ffmpeg流复制，无需重编码）"""
         try:
             print("🔧 合并视频和音频...")
-            
+
             # 获取文件大小
             video_size_mb = os.path.getsize(video_path) / (1024 * 1024)
             audio_size_mb = os.path.getsize(audio_path) / (1024 * 1024) if audio_path and os.path.exists(audio_path) else 0
             total_size_mb = video_size_mb + audio_size_mb
-            
+
             print(f"📊 文件大小: 视频 {video_size_mb:.1f}MB + 音频 {audio_size_mb:.1f}MB = 总计 {total_size_mb:.1f}MB")
-            
-            # 选择合并策略
-            if total_size_mb > 500 and self.system_info['available_memory_gb'] > 8:
-                # 大文件且有足够内存，尝试RAM磁盘
-                print("🚀 尝试使用RAM磁盘加速合并...")
-                if self._merge_with_ramdisk(video_path, audio_path, output_path):
-                    return True
-                else:
-                    print("⚠️  RAM磁盘合并失败，回退到基础合并")
-            
+
             # 基础合并
-            print("⚡ 使用基础合并方法...")
+            print("⚡ 开始合并...")
             return self._merge_basic(video_path, audio_path, output_path)
             
         except Exception as e:
@@ -1311,8 +1244,11 @@ class BilibiliVideoDownloader:
 
 def main():
     """主函数"""
-    # 设置目录
+    # 设置目录（F盘不存在时回退到脚本所在目录）
     base_dir = r"F:\视频\b站视频"
+    if not os.path.exists(os.path.splitdrive(base_dir)[0] + os.sep):
+        print(f"⚠️  未检测到F盘，改用脚本所在目录")
+        base_dir = os.path.dirname(os.path.abspath(__file__))
     
     # 询问线程数
     print("=" * 60)

@@ -1,11 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-B站Cookie设置脚本（自定义保存路径）
+B站Cookie一键设置脚本（手动获取 + 自动验证保存）
+
+使用流程（先登录 bilibili.com，然后任选一种方式获取）：
+方式A（无需装任何东西）：
+  1. 按 F12 打开开发者工具 → Network（网络）标签 → F5 刷新页面
+  2. 点任意 www.bilibili.com 的请求 → Request Headers 里找到 Cookie 一行
+  3. 右键它的值 → Copy value
+  4. 运行本脚本 → 自动读取剪贴板并验证
+方式B（一次性装扩展，之后最快）：
+  1. Edge 装 cookie 导出扩展（如 Get cookies.txt）
+  2. 登录后点扩展图标 → Export，保存到 Downloads/cookies.txt
+  3. 运行本脚本 → 自动读取该文件并验证
+
+注意：SESSDATA 是 HttpOnly cookie，控制台的 document.cookie 拿不到它，不要用
 """
 
 import os
-import sys
+import subprocess
 
 # ====== 自定义路径配置 ======
 COOKIE_DIR = r"F:\视频\b站视频"
@@ -16,213 +29,142 @@ if not os.path.exists(os.path.splitdrive(COOKIE_DIR)[0] + os.sep):
 COOKIE_FILE = os.path.join(COOKIE_DIR, "bilibili_cookies.txt")
 # ===========================
 
-def ensure_dir():
-    """确保目标目录存在"""
-    os.makedirs(COOKIE_DIR, exist_ok=True)
+REQUIRED_FIELDS = ["SESSDATA", "bili_jct", "DedeUserID"]
+# 判定字符串是否为B站Cookie的特征字段
+COOKIE_MARKERS = ["SESSDATA=", "buvid3=", "bili_jct=", "DedeUserID="]
 
-def setup_cookie_manual():
-    """手动设置Cookie"""
-    ensure_dir()  # 确保目录存在
-    print("=" * 60)
-    print("🎬 B站Cookie设置工具")
-    print("=" * 60)
-    print("\n请按照以下步骤获取Cookie：")
-    print("")
-    print("1. 在浏览器中登录B站 (www.bilibili.com)")
-    print("2. 按F12打开开发者工具")
-    print("3. 点击'Network'(网络)标签")
-    print("4. 刷新页面 (F5)")
-    print("5. 在请求列表中找到www.bilibili.com")
-    print("6. 点击它，在右侧找到'Request Headers'(请求头)")
-    print("7. 找到'Cookie'字段")
-    print("8. 复制整个Cookie值")
-    print("")
-    print("或者更简单的方法：")
-    print("1. 登录B站后，在地址栏输入：javascript:alert(document.cookie)")
-    print("2. 按回车")
-    print("3. 复制弹出框中的所有内容")
-    print("")
-    print("=" * 60)
-    
-    cookie_input = input("\n请粘贴您的Cookie（回车结束输入）:\n")
 
-    cookie_str = cookie_input.strip()
-    
-    # 清理Cookie字符串
-    cookie_str = ' '.join(cookie_str.split())  # 移除多余空格
-    
-    # 检查关键字段
-    required_fields = ['SESSDATA', 'bili_jct', 'DedeUserID']
-    missing_fields = []
-    
-    for field in required_fields:
-        if field not in cookie_str:
-            missing_fields.append(field)
-    
-    if missing_fields:
-        print(f"\n⚠️  警告：缺少关键Cookie字段: {', '.join(missing_fields)}")
-        print("这可能导致无法下载充电专属视频")
-        proceed = input("是否继续保存? (y/n): ").lower()
-        if proceed != 'y':
-            print("❌ 已取消")
+def read_clipboard():
+    """读取剪贴板文本（Windows PowerShell），不是B站Cookie则返回None"""
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+            capture_output=True, timeout=5,
+        )
+        text = result.stdout.decode("gbk", errors="replace").strip()
+        if any(marker in text for marker in COOKIE_MARKERS):
+            return text
+    except Exception:
+        pass
+    return None
+
+
+def read_extension_export():
+    """读取扩展导出的 Netscape 格式 cookies.txt（Downloads 目录）"""
+    path = os.path.join(os.path.expanduser("~"), "Downloads", "cookies.txt")
+    if not os.path.isfile(path):
+        return None
+    try:
+        parts = []
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                cols = line.split("\t")
+                if len(cols) >= 7 and "bilibili.com" in cols[0]:
+                    parts.append(f"{cols[5]}={cols[6]}")
+        cookie_str = "; ".join(parts)
+        if any(marker in cookie_str for marker in COOKIE_MARKERS):
+            return cookie_str
+    except Exception:
+        pass
+    return None
+
+
+def test_and_save(cookie_str: str) -> bool:
+    """验证登录状态，有效则保存到 Cookie 文件"""
+    import requests  # 延迟导入
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0",
+        "Cookie": cookie_str,
+    }
+    try:
+        print("🔍 验证登录状态...")
+        response = requests.get(
+            "https://api.bilibili.com/x/web-interface/nav", headers=headers, timeout=10
+        )
+        data = response.json()
+        if data.get("code") == 0 and data.get("data", {}).get("isLogin", False):
+            print(f"✅ Cookie有效！登录用户: {data['data'].get('uname', '未知')}")
+        else:
+            cookie_dict = dict(p.split("=", 1) for p in cookie_str.split("; ") if "=" in p)
+            if "SESSDATA" not in cookie_dict:
+                print("❌ 缺少 SESSDATA 字段")
+                print("   SESSDATA 是 HttpOnly cookie，控制台的 document.cookie 拿不到")
+                print("   请改用 Network 面板复制 Cookie 请求头（见下方指引）")
+            else:
+                print("❌ Cookie无效或已过期，请重新获取")
             return False
-    
-    # 保存Cookie到自定义路径
-    with open(COOKIE_FILE, 'w', encoding='utf-8') as f:
+    except Exception as e:
+        print(f"❌ 验证失败: {e}")
+        return False
+
+    cookie_dict = dict(p.split("=", 1) for p in cookie_str.split("; ") if "=" in p)
+    missing = [f for f in REQUIRED_FIELDS if f not in cookie_dict]
+    if missing:
+        print(f"⚠️  缺少关键字段: {', '.join(missing)}（可能影响充电视频下载）")
+
+    os.makedirs(COOKIE_DIR, exist_ok=True)
+    with open(COOKIE_FILE, "w", encoding="utf-8") as f:
         f.write(cookie_str)
-    
-    print(f"\n✅ Cookie已保存到 {COOKIE_FILE}")
-    print(f"   文件大小: {len(cookie_str)} 字符")
-    
-    # 显示部分Cookie（不显示完整值）
-    cookies = {}
-    for item in cookie_str.split(';'):
-        item = item.strip()
-        if '=' in item:
-            key, value = item.split('=', 1)
-            cookies[key] = value
-    
-    print(f"   包含的Cookie字段: {len(cookies)} 个")
-    for key in cookies.keys():
-        print(f"   - {key}")
-    
+    print(f"✅ Cookie已保存到 {COOKIE_FILE}")
     return True
 
-def setup_cookie_from_browser():
-    """从浏览器自动获取Cookie"""
-    ensure_dir()  # 确保目录存在
-    try:
-        import browser_cookie3
-        
-        print("🔍 正在从浏览器获取Cookie...")
-        
-        # 尝试各种浏览器
-        browsers = [
-            ('Chrome', browser_cookie3.chrome),
-            ('Edge', browser_cookie3.edge),
-            ('Firefox', browser_cookie3.firefox),
-            ('Opera', browser_cookie3.opera),
-            ('Brave', browser_cookie3.brave),
-        ]
-        
-        for browser_name, browser_func in browsers:
-            try:
-                print(f"   尝试 {browser_name}...")
-                cookies = browser_func(domain_name='.bilibili.com')
-                
-                if cookies:
-                    cookie_dict = {}
-                    for cookie in cookies:
-                        cookie_dict[cookie.name] = cookie.value
-                    
-                    # 构建cookie字符串
-                    cookie_str = '; '.join([f'{k}={v}' for k, v in cookie_dict.items()])
-                    
-                    # 检查是否包含关键cookie
-                    required_cookies = ['SESSDATA', 'bili_jct', 'DedeUserID']
-                    if all(req in cookie_dict for req in required_cookies):
-                        with open(COOKIE_FILE, 'w', encoding='utf-8') as f:
-                            f.write(cookie_str)
-                        
-                        print(f"✅ 从 {browser_name} 成功获取Cookie")
-                        print(f"   已保存到 {COOKIE_FILE}")
-                        return True
-            except Exception as e:
-                continue
-        
-        print("❌ 无法从浏览器获取完整Cookie")
-        return False
-        
-    except ImportError:
-        print("❌ 未安装 browser-cookie3 库")
-        print("💡 可以安装: pip install browser-cookie3")
-        return False
 
-def test_cookie():
-    """测试Cookie是否有效"""
-    if not os.path.exists(COOKIE_FILE):
-        print(f"❌ 未找到cookie文件: {COOKIE_FILE}")
-        return False
-    
-    with open(COOKIE_FILE, 'r', encoding='utf-8') as f:
-        cookie_str = f.read().strip()
-    
-    if not cookie_str:
-        print("❌ cookie文件为空")
-        return False
-    
-    import requests
-    
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0',
-        'Cookie': cookie_str
-    }
-    
-    try:
-        print("🔍 测试登录状态...")
-        response = requests.get('https://api.bilibili.com/x/web-interface/nav', 
-                               headers=headers, timeout=5)
-        
-        if response.status_code == 200:
-            data = response.json()
-            if data.get('code') == 0 and data.get('data', {}).get('isLogin', False):
-                username = data['data'].get('uname', '未知')
-                print(f"✅ Cookie有效！登录用户: {username}")
-                return True
-            else:
-                print("❌ Cookie无效或已过期")
-                return False
-        else:
-            print(f"❌ 请求失败: HTTP {response.status_code}")
-            return False
-            
-    except Exception as e:
-        print(f"❌ 测试失败: {e}")
-        return False
+def print_guides():
+    """打印两种获取方式的详细步骤"""
+    print("\n" + "=" * 60)
+    print("请先登录 bilibili.com，然后按任一方式获取Cookie：")
+    print("=" * 60)
+    print("方式A（无需装任何东西）：")
+    print("  1. 按 F12 打开开发者工具 → Network（网络）标签")
+    print("  2. 按 F5 刷新页面")
+    print("  3. 点任意 www.bilibili.com 开头的请求")
+    print("  4. 右侧 Request Headers 里找到 Cookie 一行")
+    print("  5. 右键该行的值 → Copy value（整段复制）")
+    print("方式B（一次性装扩展，之后每次最快）：")
+    print("  1. Edge 装 cookie 导出扩展（如 Get cookies.txt）")
+    print("  2. 点扩展图标 → Export，保存到 Downloads/cookies.txt")
+    print("=" * 60)
+
+
+def manual_paste():
+    """手动粘贴兜底"""
+    cookie_input = input("\n请粘贴Cookie（回车结束输入）:\n")
+    cookie_str = " ".join(cookie_input.strip().split())
+    if cookie_str:
+        test_and_save(cookie_str)
+    else:
+        print("❌ 未输入Cookie")
+
 
 def main():
-    """主函数"""
     print("=" * 60)
-    print("🎬 B站Cookie管理器")
+    print("🎬 B站Cookie一键设置")
     print("=" * 60)
-    
-    if os.path.exists(COOKIE_FILE):
-        print(f"📁 已发现现有cookie文件: {COOKIE_FILE}")
-        choice = input("是否重新设置Cookie? (y/n): ").lower()
-        if choice != 'y':
-            print("使用现有Cookie文件")
-            test_cookie()
-            return
-    
-    print("\n请选择Cookie获取方式:")
-    print("1. 手动粘贴Cookie")
-    print("2. 从浏览器自动获取 (需要browser-cookie3)")
-    print("3. 测试现有Cookie")
-    print("4. 退出")
-    
-    choice = input("\n请选择 (1-4): ").strip()
-    
-    if choice == '1':
-        setup_cookie_manual()
-    elif choice == '2':
-        if not setup_cookie_from_browser():
-            print("\n⚠️  自动获取失败，请尝试手动方式")
-            setup_cookie_manual()
-    elif choice == '3':
-        if os.path.exists(COOKIE_FILE):
-            test_cookie()
-        else:
-            print(f"❌ 未找到cookie文件: {COOKIE_FILE}")
-    elif choice == '4':
-        print("👋 退出")
-        return
-    else:
-        print("❌ 无效选择")
-    
-    # 最后测试一次
-    if os.path.exists(COOKIE_FILE):
-        print("\n" + "=" * 60)
-        test_cookie()
+
+    # 依次尝试：剪贴板 → 扩展导出文件
+    sources = []
+    clipboard = read_clipboard()
+    if clipboard:
+        sources.append(("剪贴板", clipboard))
+    exported = read_extension_export()
+    if exported:
+        sources.append(("Downloads/cookies.txt", exported))
+
+    if sources:
+        for name, cookie_str in sources:
+            print(f"\n🔎 尝试 {name} 中的 Cookie...")
+            if test_and_save(cookie_str):
+                return
+        print("\n⚠️  以上来源的 Cookie 均无效，请重新获取")
+
+    print_guides()
+    manual_paste()
+
 
 if __name__ == "__main__":
     main()
+    input("\n按回车键退出...")

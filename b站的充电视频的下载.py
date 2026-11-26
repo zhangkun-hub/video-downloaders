@@ -684,10 +684,12 @@ class BilibiliVideoDownloader:
     def download_file_multithreaded(self, url: str, headers: Dict, filename: str, chunk_size: int = 1024 * 1024) -> bool:
         """多线程下载文件，大幅提高下载速度"""
         try:
-            # 尝试用HEAD获取文件大小（失败或403时回退到单线程GET下载）
+            # 尝试用HEAD获取文件大小（失败时回退到单线程GET下载）
+            # 注意去掉Range头：带Range的HEAD部分CDN不返回content-length
             total_size = 0
             try:
-                response = self.session.head(url, headers=headers, timeout=10)
+                head_headers = {k: v for k, v in headers.items() if k.lower() != "range"}
+                response = self.session.head(url, headers=head_headers, timeout=10)
                 if response.status_code == 200:
                     total_size = int(response.headers.get('content-length', 0))
             except:
@@ -836,10 +838,11 @@ class BilibiliVideoDownloader:
     def download_file_single(self, url: str, headers: Dict, filename: str, chunk_size: int = 1024 * 1024) -> bool:
         """单线程下载文件（备用），支持断点续传"""
         try:
-            # 尝试用HEAD获取文件大小（失败或403时不阻塞下载）
+            # 尝试用HEAD获取文件大小（去掉Range头，带Range的HEAD部分CDN不返回content-length）
             total_size = 0
             try:
-                response = self.session.head(url, headers=headers, timeout=10)
+                head_headers = {k: v for k, v in headers.items() if k.lower() != "range"}
+                response = self.session.head(url, headers=head_headers, timeout=10)
                 if response.status_code == 200:
                     total_size = int(response.headers.get('content-length', 0))
             except:
@@ -860,20 +863,32 @@ class BilibiliVideoDownloader:
                 print(f"❌ 下载失败: HTTP {response.status_code}")
                 return False
 
+            # HEAD拿不到大小时，从响应头再解析（Range请求返回Content-Range）
+            if total_size == 0:
+                content_range = response.headers.get('content-range', '')
+                m = re.match(r'bytes \d+-\d+/(\d+)', content_range)
+                if m:
+                    total_size = int(m.group(1))
+                else:
+                    total_size = int(response.headers.get('content-length', 0))
+
             os.makedirs(os.path.dirname(filename) if os.path.dirname(filename) else '.', exist_ok=True)
 
             print(f"📥 下载 {os.path.basename(filename)}...")
 
             with open(filename, mode) as f:
-                if total_size == 0:
-                    # 未知文件大小，流式写入
-                    for chunk in response.iter_content(chunk_size=chunk_size):
-                        if chunk:
-                            f.write(chunk)
-                else:
+                if total_size > 0:
                     total_to_download = total_size - downloaded_size
 
                     with tqdm(total=total_to_download, unit='B', unit_scale=True,
+                              desc=os.path.basename(filename)[:20], ncols=80) as pbar:
+                        for chunk in response.iter_content(chunk_size=chunk_size):
+                            if chunk:
+                                f.write(chunk)
+                                pbar.update(len(chunk))
+                else:
+                    # 完全未知大小：无百分比进度条，显示已下载量
+                    with tqdm(unit='B', unit_scale=True,
                               desc=os.path.basename(filename)[:20], ncols=80) as pbar:
                         for chunk in response.iter_content(chunk_size=chunk_size):
                             if chunk:
@@ -896,9 +911,11 @@ class BilibiliVideoDownloader:
         """智能选择下载方式"""
         # 根据文件大小决定使用多线程还是单线程
         try:
-            response = self.session.head(url, headers=headers, timeout=5)
+            # HEAD请求去掉Range头（带Range的HEAD部分CDN不返回content-length）
+            head_headers = {k: v for k, v in headers.items() if k.lower() != "range"}
+            response = self.session.head(url, headers=head_headers, timeout=5)
             total_size = int(response.headers.get('content-length', 0))
-            
+
             # 文件大于50MB且线程数大于1时使用多线程
             if total_size > 50 * 1024 * 1024 and self.max_workers > 1:
                 return self.download_file_multithreaded(url, headers, filename, chunk_size)
